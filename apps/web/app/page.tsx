@@ -1,8 +1,7 @@
 import Link from "next/link";
 import ApiHealth from "@/app/components/ApiHealth";
 import GoogleLoginStatus from "./components/GoogleLoginStatus";
-import CalendarEvents from "./components/CalendarEvents";
-import ChatComposer from "./components/ChatComposer";
+import ChatWorkspace from "./components/ChatWorkspace";
 
 const suggestions = [
   "What's on my calendar next week?",
@@ -36,7 +35,7 @@ export default function Home() {
       </header>
 
       <section className="chat-layout">
-        <div className="welcome-view">
+        <ChatWorkspace suggestions={suggestions}>
           <div className="welcome-orbit" aria-hidden="true">
             <div className="orbit-ring orbit-ring-outer" />
             <div className="orbit-ring orbit-ring-inner" />
@@ -57,20 +56,7 @@ export default function Home() {
           <p className="welcome-copy">
             Browse upcoming events and plan your next step with the assistant.
           </p>
-          <div className="suggestions" aria-label="Example questions">
-            {suggestions.map((suggestion, index) => (
-              <div className="suggestion" key={suggestion}>
-                <span className="suggestion-index">0{index + 1}</span>
-                <span>{suggestion}</span>
-                <span className="suggestion-arrow" aria-hidden="true">
-                  ↗
-                </span>
-              </div>
-            ))}
-          </div>
-          <CalendarEvents />
-        </div>
-        <ChatComposer />
+        </ChatWorkspace>
       </section>
     </main>
   );

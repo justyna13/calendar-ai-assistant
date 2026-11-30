@@ -90,7 +90,14 @@ export const getCalendarEvents = async (
 
 export type TChatReply = {
     reply: string;
-}
+    pending_event: {
+        id: number;
+        title: string;
+        start_at: string;
+        end_at: string;
+        status: string;
+    } | null;
+};
 
 export const chatWithCalendar = async (message: string): Promise<TChatReply> => {
     const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/chat`, {
@@ -112,3 +119,30 @@ export const chatWithCalendar = async (message: string): Promise<TChatReply> => 
 
     return response.json();
 };
+
+export type TConfirmPendingEventResult = {
+    status: string;
+    google_event_id: string;
+}
+
+export const confirmPendingEvent = async (
+    draftId: number
+): Promise<TConfirmPendingEventResult> => {
+    const reponse = await fetch(
+        `${process.env.NEXT_PUBLIC_API_URL}/api/pending_events/${draftId}/confirm`,
+        {
+            method: "POST",
+            credentials: "include"
+        }
+    );
+
+    if (!reponse.ok) {
+        const errorBody = (await reponse.json().catch(() => null)) as {
+            detail?: string;
+        } | null;
+
+        throw Error(errorBody?.detail ?? "Could not add the event to Google Calendar");
+    }
+
+    return reponse.json();
+}

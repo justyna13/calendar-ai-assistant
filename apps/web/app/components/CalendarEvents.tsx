@@ -57,18 +57,20 @@ export default function CalendarEvents() {
     void loadEvents();
   }, []);
 
-  if (state === "loading") return <p>Loading events…</p>;
-  if (state === "signed-out") return <p>Connect your Google account to view events.</p>;
-  if (state === "error") return <p>{errorMessage}</p>;
-  if (events.length === 0) return <p>No events in the next 7 days.</p>;
+  if (state === "loading") return <p className="events-status">Loading events…</p>;
+  if (state === "signed-out") {
+    return <p className="events-status">Connect your Google account to view events.</p>;
+  }
+  if (state === "error") return <p className="events-status">{errorMessage}</p>;
+  if (events.length === 0) return <p className="events-status">No events in the next 7 days.</p>;
 
   return (
-    <section aria-labelledby="calendar-events-heading" className="mt-2">
+    <section aria-labelledby="calendar-events-heading" className="events">
       <h2 id="calendar-events-heading">Upcoming events</h2>
       <ul>
         {events.map((event) => (
           <li key={event.id}>
-            <strong>{event.summary || "No title"}</strong>&nbsp;
+            <strong>{event.summary || "No title"}</strong>
             <time>{formatEventStart(event)}</time>
           </li>
         ))}

@@ -9,19 +9,47 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 from openai import OpenAI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator, ValidationError
 from sqlalchemy.orm import Session
 
 from config.settings import settings
 from database import get_db
 from services.google_calendar import get_calendar_events_form_google
 from services.session_store import get_account_for_session
+from models.pending_event import PendingEvent
 
 router = APIRouter(prefix="/api", tags=["chat"])
 logger = logging.getLogger(__name__)
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
+
+class ProposedEventArgs(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    description: str | None = Field(default=None, max_length=255)
+    location: str | None = Field(default=None, max_length=64)
+    start_at: datetime
+    end_at: datetime
+
+    @model_validator(mode="after")
+    def validate_time_range(self):
+        if self.start_at.tzinfo is None or self.end_at.tzinfo is None:
+            raise ValueError("start_at and end_at must include timezone")
+        if self.end_at <= self.start_at:
+            raise ValueError("end_at must be later than start_at")
+        return self
+
+
+class PendingEventResponse(BaseModel):
+    id: int
+    title: str
+    start_at: datetime
+    end_at: datetime
+    status: str
+
+class ChatResponse(BaseModel):
+    reply: str
+    pending_event: PendingEventResponse | None = None
 
 
 def parse_iso_datetime(value: str | datetime) -> datetime:
@@ -148,6 +176,33 @@ def build_calendar_tool() -> dict[str, Any]:
         }
     }
 
+def build_propose_calendar_tool() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "propose_calendar_event",
+            "description": "Prepare a calendar event draft. Do not save it to Google Calendar.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "location": {"type": "string"},
+                    "start_at": {
+                        "type": "string",
+                        "format": "date-time",
+                    },
+                    "end_at": {
+                        "type": "string",
+                        "format": "date-time",
+                    },
+                },
+                "required": ["title", "start_at", "end_at"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
 def get_calendar_events_tool(account, payload: dict[str, str]) -> list[dict[str, Any]]:
     time_min = parse_iso_datetime(payload["time_min"])
     time_max = parse_iso_datetime(payload["time_max"])
@@ -158,14 +213,18 @@ def chat_with_calendar(
     payload: ChatRequest,
     request: Request,
     db: Session = Depends(get_db)
-) -> dict[str, str]:
+) -> ChatResponse:
     account = get_account_for_session(request.cookies.get("session"), db)
     if account is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    client = OpenAI(base_url=settings.ollama_base_url, api_key="ollama")
+    client = OpenAI(
+        base_url=settings.ollama_base_url,
+        api_key="ollama",
+        timeout=120,
+    )
 
-    tools = [build_calendar_tool()]
+    tools = [build_calendar_tool(), build_propose_calendar_tool()]
 
     current_time = datetime.now(ZoneInfo("Europe/Warsaw"))
 
@@ -190,7 +249,13 @@ def chat_with_calendar(
         "Listę wydarzeń zapisuj jako zwykły tekst, po jednym wydarzeniu w każdym wierszu, bez Markdown, pogrubień i emoji. "
         "Dla każdego wydarzenia podaj datę, godzinę (jeśli jest) i tytuł; wydarzenia całodniowe oznacz jako całodniowe. "
         "W danych Google Calendar end.date jest datą końcową wyłączną: nie pokazuj jej jako dnia wydarzenia. "
-        "Dla wydarzenia jednodniowego pokaż tylko datę startu, a dla wielodniowego zakończ na dniu poprzedzającym end.date."
+        "Dla wydarzenia jednodniowego pokaż tylko datę startu, a dla wielodniowego zakończ na dniu poprzedzającym end.date. "
+        "Gdy użytkownik prosi o dodanie wydarzenia, od razu wywołaj narzędzie propose_calendar_event, "
+        "nie pytaj o potwierdzenie w tekście. Jeśli nie podano czasu trwania, przyjmij 1 godzinę. "
+        "Podawaj start_at i end_at w formacie ISO 8601 ze strefą czasową Europe/Warsaw, np. 2026-12-08T12:30:00+01:00. "
+        "Narzędzie tworzy tylko szkic: użytkownik zatwierdza go przyciskiem w aplikacji. "
+        "Nigdy nie pisz, że wydarzenie zostało dodane do kalendarza. Napisz, że przygotowałeś szkic do zatwierdzenia. "
+        "/no_think"
     )
 
     messages = [
@@ -203,7 +268,8 @@ def chat_with_calendar(
             model=settings.ollama_model,
             messages=messages,
             tools=tools,
-            temperature=0.2
+            temperature=0.2,
+            max_tokens=2048,
         )
         assistant_message = first_response.choices[0].message
     except Exception as exc:
@@ -218,6 +284,7 @@ def chat_with_calendar(
 
     tool_results = []
     assistant_tool_calls = []
+    pending_event: PendingEventResponse | None = None
 
     for tool_call in assistant_message.tool_calls:
         assistant_tool_calls.append(
@@ -230,6 +297,52 @@ def chat_with_calendar(
                 },
             }
         )
+
+        if tool_call.function.name == "propose_calendar_event":
+            try:
+                proposal = ProposedEventArgs.model_validate(
+                    json.loads(tool_call.function.arguments or "{}")
+                )
+            except (ValidationError, json.JSONDecodeError) as exc:
+                tool_results.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "content": json.dumps({"error": str(exc)}),
+                })
+                continue
+
+            draft = PendingEvent(
+                account_id=account.id,
+                title=proposal.title,
+                description=proposal.description,
+                location=proposal.location,
+                start_at=proposal.start_at.astimezone(timezone.utc),
+                end_at=proposal.end_at.astimezone(timezone.utc)
+            )
+            db.add(draft)
+            db.commit()
+            pending_event = PendingEventResponse(
+                id=draft.id,
+                title=draft.title,
+                start_at=draft.start_at.replace(tzinfo=timezone.utc),
+                end_at=draft.end_at.replace(tzinfo=timezone.utc),
+                status=draft.status
+            )
+
+            tool_results.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "name": tool_call.function.name,
+                "content": json.dumps({
+                    "draft_id": draft.id,
+                    "status": draft.status,
+                    "title": draft.title,
+                    "start_at": draft.start_at.replace(tzinfo=timezone.utc).isoformat(),
+                    "end_at": draft.end_at.replace(tzinfo=timezone.utc).isoformat(),
+                }),
+            })
+            continue
 
         if tool_call.function.name != "get_calendar_events":
             tool_results.append(
@@ -281,7 +394,8 @@ def chat_with_calendar(
         final_response = client.chat.completions.create(
             model=settings.ollama_model,
             messages=follow_up_message,
-            temperature=0.2
+            temperature=0.2,
+            max_tokens=2048,
         )
     except Exception as exc:
         raise HTTPException(
@@ -290,4 +404,4 @@ def chat_with_calendar(
         ) from exc
 
     reply = final_response.choices[0].message.content or "I could not produce a final answer from the model."
-    return {"reply": reply}
+    return ChatResponse(reply=reply, pending_event=pending_event)

@@ -22,7 +22,7 @@ router = APIRouter()
 SCOPES = [
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
-    "https://www.googleapis.com/auth/calendar.events.owned.readonly",
+    "https://www.googleapis.com/auth/calendar.events.owned",
 ]
 
 CLIENT_CONFIG = {
@@ -114,6 +114,18 @@ def google_callback(
     )
     flow.fetch_token(authorization_response=str(request.url))
 
+    granted_scopes = (
+        flow.credentials.granted_scopes
+        or flow.credentials.scopes
+        or []
+    )
+    calendar_write_scope = "https://www.googleapis.com/auth/calendar.events.owned"
+    if calendar_write_scope not in granted_scopes:
+        raise HTTPException(
+            status_code=403,
+            detail="Google Calendar write permission was not granted.",
+        )
+
     id_token_value = flow.credentials.id_token
     if not id_token_value:
         raise HTTPException(status_code=400, detail="Google ID token is missing")
@@ -147,14 +159,14 @@ def google_callback(
             google_sub=google_sub,
             email=email,
             refresh_token_encrypted=encrypt_token(refresh_token),
-            granted_scopes=flow.credentials.scopes or [],
+            granted_scopes=granted_scopes or [],
         )
         db.add(account)
     else:
         account.email = email
         if refresh_token:
             account.refresh_token_encrypted = encrypt_token(refresh_token)
-        account.granted_scopes = flow.credentials.scopes or account.granted_scopes
+        account.granted_scopes = granted_scopes or account.granted_scopes
 
     db.flush()
 

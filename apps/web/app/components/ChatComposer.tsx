@@ -1,13 +1,38 @@
 "use client";
 
-import { useState } from "react";
-import { chatWithCalendar } from "@/lib/api";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { chatWithCalendar, confirmPendingEvent, type TChatReply } from "@/lib/api";
 
-export default function ChatComposer() {
-  const [message, setMessage] = useState("");
+function formatDraftDate(value: string): string {
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(value));
+}
+
+type ChatComposerProps = {
+  message: string;
+  onMessageChange: (message: string) => void;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+};
+
+export default function ChatComposer({ message, onMessageChange, inputRef }: ChatComposerProps) {
   const [reply, setReply] = useState("");
+  const [pendingEvent, setPendingEvent] = useState<TChatReply["pending_event"]>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [confirmError, setConfirmError] = useState("");
+  const resultsRef = useRef<HTMLDivElement>(null);
+
+  const hasResults = Boolean(error || reply || pendingEvent);
+
+  // Bring a new answer into view instead of leaving it below the fold.
+  useEffect(() => {
+    if (hasResults) {
+      resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [hasResults, reply, pendingEvent, error]);
 
   async function handleSend() {
     const trimmed = message.trim();
@@ -18,11 +43,14 @@ export default function ChatComposer() {
     setLoading(true);
     setError("");
     setReply("");
+    setPendingEvent(null);
+    setConfirmError("");
 
     try {
       const data = await chatWithCalendar(trimmed);
       setReply(data.reply);
-      setMessage("");
+      setPendingEvent(data.pending_event);
+      onMessageChange("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong while chatting");
     } finally {
@@ -30,66 +58,113 @@ export default function ChatComposer() {
     }
   }
 
+  async function handleConfirm() {
+    if (!pendingEvent || confirming) {
+      return;
+    }
+
+    setConfirming(true);
+    setConfirmError("");
+
+    try {
+      const result = await confirmPendingEvent(pendingEvent.id);
+      setPendingEvent({ ...pendingEvent, status: result.status });
+    } catch (err) {
+      setConfirmError(
+        err instanceof Error ? err.message : "Could not add the event to Google Calendar"
+      );
+    } finally {
+      setConfirming(false);
+    }
+  }
+
   return (
-    <div className="composer-wrap">
-      <div className="composer" aria-label="Assistant message composer">
-        <textarea
-          aria-label="Message your assistant"
-          placeholder="Ask about your calendar..."
-          rows={1}
-          value={message}
-          onChange={(event) => setMessage(event.target.value)}
-          disabled={loading}
-          onKeyDown={(event) => {
-            if (
-                event.key === "Enter" &&
-                !event.shiftKey &&
-                !event.nativeEvent.isComposing
-            ){
+    <>
+      {hasResults && (
+        <div className="chat-results" ref={resultsRef} aria-live="polite">
+          {error && (
+            <div role="alert" className="chat-error">
+              {error}
+            </div>
+          )}
+
+          {reply && <div className="chat-reply">{reply}</div>}
+
+          {pendingEvent && (
+            <section aria-labelledby="pending-event-title" className="draft-card">
+              <h2 id="pending-event-title">{pendingEvent.title}</h2>
+              <p>
+                Start:{" "}
+                <time dateTime={pendingEvent.start_at}>{formatDraftDate(pendingEvent.start_at)}</time>
+              </p>
+              <p>
+                End: <time dateTime={pendingEvent.end_at}>{formatDraftDate(pendingEvent.end_at)}</time>
+              </p>
+
+              {pendingEvent.status === "created" ? (
+                <p className="draft-note draft-note-success">Added to Google Calendar.</p>
+              ) : (
+                <>
+                  <p className="draft-note">
+                    Draft only. This event has not been added to Google Calendar.
+                  </p>
+                  <button
+                    type="button"
+                    className="draft-confirm"
+                    onClick={handleConfirm}
+                    disabled={confirming}
+                  >
+                    {confirming ? "Adding..." : "Add to Google Calendar"}
+                  </button>
+                </>
+              )}
+
+              {confirmError && (
+                <p role="alert" className="draft-note draft-note-error">
+                  {confirmError}
+                </p>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+
+      <div className="composer-wrap">
+        <div className="composer" aria-label="Assistant message composer">
+          <textarea
+            ref={inputRef}
+            aria-label="Message your assistant"
+            placeholder="Ask about your calendar..."
+            rows={1}
+            value={message}
+            onChange={(event) => onMessageChange(event.target.value)}
+            disabled={loading}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
-                void handleSend();    
-            }
-        }}
-        />
-        <button
-          className="send-button"
-          type="button"
-          title="Send message"
-          aria-label="Send message"
-          onClick={handleSend}
-          disabled={loading || !message.trim()}
-        >
-          <span className="send-icon" aria-hidden="true">
-            {loading ? "…" : "↑"}
-          </span>
-        </button>
-      </div>
-
-      {error && (
-        <div role="alert" style={{ color: "crimson", marginTop: 8 }}>
-          {error}
+                void handleSend();
+              }
+            }}
+          />
+          <button
+            className="send-button"
+            type="button"
+            title="Send message"
+            aria-label="Send message"
+            onClick={handleSend}
+            disabled={loading || !message.trim()}
+          >
+            <span className="send-icon" aria-hidden="true">
+              {loading ? "…" : "↑"}
+            </span>
+          </button>
         </div>
-      )}
-
-      {reply && (
-        <div
-          style={{
-            marginTop: 12,
-            padding: 12,
-            border: "1px solid #d9ded3",
-            borderRadius: 8,
-            background: "#fff",
-            whiteSpace: "pre-wrap",
-          }}
-        >
-          {reply}
+        <div className="composer-meta">
+          <span>GOOGLE CALENDAR</span>
+          <span className="meta-divider" />
+          <span>{loading ? "SENDING..." : "CONNECTION REQUIRED"}</span>
         </div>
-      )}
-      <div className="composer-meta">
-        <span>GOOGLE CALENDAR</span>
-        <span className="meta-divider" />
-        <span>{loading ? "SENDING..." : "CONNECTION REQUIRED"}</span>
       </div>
-    </div>
+    </>
   );
 }
